@@ -19,6 +19,7 @@ import os
 import re
 import io
 import json
+import base64
 import time
 import uuid
 import html
@@ -84,7 +85,14 @@ except ImportError:
 
 try:
     from reportlab.lib.pagesizes import LETTER
-    from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer
+    from reportlab.platypus import (
+        SimpleDocTemplate,
+        Paragraph,
+        Spacer,
+        Image,
+        Table,
+        TableStyle,
+    )
     from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
     from reportlab.lib.units import inch
 except ImportError:
@@ -440,6 +448,7 @@ def _extract_pdf_fitz_with_prominence(path):
     doc = fitz.open(path)
     sizes = []
     raw_blocks = []
+    preserved_blocks = []
     prominence = {}
     try:
         for pno in range(len(doc)):
@@ -470,10 +479,47 @@ def _extract_pdf_fitz_with_prominence(path):
                     "bold": bold,
                     "ocr": used_ocr,
                 })
+            # Preserve tables and embedded pictures. Text extraction remains
+            # available for headings and paragraphs, while these structures are
+            # carried separately to the target renderers.
+            try:
+                finder = getattr(page, "find_tables", None)
+                if finder:
+                    tables = finder()
+                    for table in getattr(tables, "tables", []):
+                        try:
+                            rows = table.extract()
+                            if rows:
+                                preserved_blocks.append({
+                                    "type": "table",
+                                    "rows": [[str(cell or "") for cell in row] for row in rows],
+                                    "page": pno,
+                                })
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+            try:
+                for image_info in page.get_images(full=True):
+                    xref = image_info[0]
+                    pix = fitz.Pixmap(doc, xref)
+                    if pix.alpha:
+                        pix = fitz.Pixmap(fitz.csRGB, pix)
+                    image_bytes = pix.tobytes("png")
+                    preserved_blocks.append({
+                        "type": "image",
+                        "data": base64.b64encode(image_bytes).decode("ascii"),
+                        "mime": "image/png",
+                        "filename": f"page_{pno + 1}_image_{xref}.png",
+                        "page": pno,
+                    })
+                    pix = None
+            except Exception:
+                pass
     finally:
         doc.close()
     if not sizes:
-        return [], {}
+        return preserved_blocks, {}
 
     sizes_sorted = sorted(sizes)
     body_size = sizes_sorted[len(sizes_sorted) // 2] or 1.0
@@ -510,6 +556,7 @@ def _extract_pdf_fitz_with_prominence(path):
                 "page": b["page"],
                 "ocr": b["ocr"],
             })
+    blocks.extend(preserved_blocks)
     return blocks, prominence
 
 
@@ -597,10 +644,13 @@ def _spawn_job(fn, *args):
 # Document model: every source format is parsed into a flat list of "blocks"
 #   {'type': 'heading', 'level': 1..6, 'text': str, 'page'/'chapter': int}
 #   {'type': 'para', 'text': str, 'page'/'chapter': int}
+#   {'type': 'table', 'rows': list[list[str]], 'page'/'chapter': int}
+#   {'type': 'image', 'data': base64, 'mime': str, 'page'/'chapter': int}
 # which every target renderer consumes. This keeps the N-format conversion
 # matrix to N extractors + N renderers instead of N^2 converters. Fidelity is
-# intentionally text/structure-level (headings + paragraphs) — images, exact
-# layout, and typography are not preserved. See README for details.
+# primarily structure-level (headings + paragraphs), but tables and embedded
+# images are retained as explicit block types. Exact layout and typography are
+# not guaranteed. See README for details.
 # ---------------------------------------------------------------------------
 
 # ---- Extractors -------------------------------------------------------
@@ -655,18 +705,53 @@ def extract_docx(path):
         raise RuntimeError("python-docx is required to read DOCX files. Install with: pip install python-docx")
     d = DocxDocument(path)
     blocks = []
-    for p in d.paragraphs:
-        text = p.text.strip()
-        if not text:
+    body = d.element.body
+    for child in body.iterchildren():
+        tag = child.tag.rsplit("}", 1)[-1]
+        if tag == "tbl":
+            table = docx_lib.table.Table(child, d)
+            rows = []
+            for row in table.rows:
+                rows.append([re.sub(r"\s+", " ", cell.text).strip() for cell in row.cells])
+            if rows:
+                blocks.append({"type": "table", "rows": rows})
             continue
-        style = (p.style.name or "") if p.style else ""
-        m = re.match(r"Heading\s*(\d+)", style, re.I)
-        if m:
-            blocks.append({"type": "heading", "level": min(int(m.group(1)), 6), "text": text})
-        elif style.lower() == "title":
-            blocks.append({"type": "heading", "level": 1, "text": text})
-        else:
-            blocks.append({"type": "para", "text": text})
+        if tag != "p":
+            continue
+
+        from docx.text.paragraph import Paragraph
+        p = Paragraph(child, d)
+        text = p.text.strip()
+        if text:
+            style = (p.style.name or "") if p.style else ""
+            m = re.match(r"Heading\s*(\d+)", style, re.I)
+            if m:
+                blocks.append({"type": "heading", "level": min(int(m.group(1)), 6), "text": text})
+            elif style.lower() == "title":
+                blocks.append({"type": "heading", "level": 1, "text": text})
+            else:
+                blocks.append({"type": "para", "text": text})
+
+        # Preserve pictures stored as DrawingML blips. Keeping the original
+        # relationship data lets every renderer embed or package the image.
+        for blip in p._p.xpath(".//a:blip"):
+            rid = blip.get("{http://schemas.openxmlformats.org/officeDocument/2006/relationships}embed")
+            if not rid:
+                continue
+            try:
+                part = p.part.related_parts[rid]
+                image_bytes = part.blob
+                content_type = getattr(part, "content_type", "image/png")
+                partname = getattr(part, "partname", None)
+                image_name = getattr(partname, "name", str(partname or "image"))
+                blocks.append({
+                    "type": "image",
+                    "data": base64.b64encode(image_bytes).decode("ascii"),
+                    "mime": content_type,
+                    "filename": image_name,
+                })
+            except Exception:
+                continue
     return blocks
 
 
@@ -688,14 +773,71 @@ def extract_epub(path):
             soup = BeautifulSoup(item.get_content(), "lxml")
         except Exception:
             soup = BeautifulSoup(item.get_content(), "html.parser")
-        for tag in soup.find_all(["h1", "h2", "h3", "h4", "h5", "h6", "p"]):
-            text = re.sub(r"\s+", " ", tag.get_text(strip=True))
-            if not text:
+        body = soup.body or soup
+
+        def process_node(tag):
+            if tag.name in ("script", "style"):
+                return
+            if tag.name and re.match(r"h[1-6]", tag.name):
+                text = re.sub(r"\s+", " ", tag.get_text(" ", strip=True))
+                if text:
+                    blocks.append({
+                        "type": "heading",
+                        "level": int(tag.name[1]),
+                        "text": text,
+                        "chapter": chapter_idx,
+                    })
+            elif tag.name == "p":
+                text = re.sub(r"\s+", " ", tag.get_text(" ", strip=True))
+                if text:
+                    blocks.append({"type": "para", "text": text, "chapter": chapter_idx})
+                for img in tag.find_all("img"):
+                    process_image(img)
+            elif tag.name == "table":
+                rows = []
+                for tr in tag.find_all("tr"):
+                    cells = tr.find_all(["th", "td"], recursive=False)
+                    if not cells:
+                        continue
+                    rows.append([
+                        re.sub(r"\s+", " ", cell.get_text(" ", strip=True)).strip()
+                        for cell in cells
+                    ])
+                if rows:
+                    blocks.append({"type": "table", "rows": rows, "chapter": chapter_idx})
+            elif tag.name == "img":
+                process_image(tag)
+
+        def process_image(tag):
+            src = (tag.get("src") or "").strip()
+            if not src:
+                return
+            image_bytes = None
+            mime = "image/png"
+            try:
+                item_dir = os.path.dirname(getattr(item, "file_name", "") or "")
+                href = os.path.normpath(os.path.join(item_dir, src)).replace("\\", "/")
+                image_item = book.get_item_with_href(href)
+                if image_item is None:
+                    image_item = book.get_item_with_href(src)
+                if image_item is not None:
+                    image_bytes = image_item.get_content()
+                    mime = getattr(image_item, "media_type", None) or mime
+            except Exception:
+                pass
+            if image_bytes:
+                blocks.append({
+                    "type": "image",
+                    "data": base64.b64encode(image_bytes).decode("ascii"),
+                    "mime": mime,
+                    "filename": os.path.basename(src),
+                    "chapter": chapter_idx,
+                })
+
+        for tag in body.find_all(["h1", "h2", "h3", "h4", "h5", "h6", "p", "table", "img"], recursive=True):
+            if tag.name == "img" and tag.find_parent(["p", "table"]):
                 continue
-            if tag.name.startswith("h"):
-                blocks.append({"type": "heading", "level": int(tag.name[1]), "text": text, "chapter": chapter_idx})
-            else:
-                blocks.append({"type": "para", "text": text, "chapter": chapter_idx})
+            process_node(tag)
     return blocks
 
 
@@ -725,10 +867,32 @@ def extract_md(path):
         if buf:
             text = re.sub(r"\s+", " ", " ".join(buf)).strip()
             if text:
-                blocks.append({"type": "para", "text": text})
+                image_match = re.search(r"!\[([^\]]*)\]\(([^)]+)\)", text)
+                if image_match:
+                    image_src = image_match.group(2)
+                    image_data = None
+                    image_mime = "image/png"
+                    try:
+                        candidate = Path(path).parent / image_src
+                        if candidate.is_file():
+                            image_data = base64.b64encode(candidate.read_bytes()).decode("ascii")
+                    except Exception:
+                        pass
+                    blocks.append({
+                        "type": "image",
+                        "filename": os.path.basename(image_match.group(2)),
+                        "src": image_match.group(2),
+                        "data": image_data,
+                        "mime": image_mime,
+                    })
+                else:
+                    blocks.append({"type": "para", "text": text})
             buf.clear()
 
-    for line in content.splitlines():
+    lines = content.splitlines()
+    i = 0
+    while i < len(lines):
+        line = lines[i]
         stripped = line.strip()
         m = re.match(r"^(#{1,6})\s+(.*)$", stripped)
         if m:
@@ -737,10 +901,24 @@ def extract_md(path):
             text = m.group(2).strip()
             if text:
                 blocks.append({"type": "heading", "level": level, "text": text})
+        elif "|" in stripped and i + 1 < len(lines) and re.match(r"^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)+\|?\s*$", lines[i + 1].strip()):
+            flush()
+            def split_md_row(row):
+                row = row.strip().strip("|")
+                return [cell.strip() for cell in row.split("|")]
+            header = split_md_row(stripped)
+            i += 2
+            rows = [header]
+            while i < len(lines) and "|" in lines[i] and lines[i].strip():
+                rows.append(split_md_row(lines[i]))
+                i += 1
+            blocks.append({"type": "table", "rows": rows})
+            continue
         elif not stripped:
             flush()
         else:
             buf.append(stripped)
+        i += 1
     flush()
     return blocks
 
@@ -758,14 +936,55 @@ def extract_html(path):
         tag.decompose()
     blocks = []
     body = soup.body or soup
-    for tag in body.find_all(["h1", "h2", "h3", "h4", "h5", "h6", "p"]):
-        text = re.sub(r"\s+", " ", tag.get_text(strip=True))
-        if not text:
-            continue
-        if tag.name.startswith("h"):
-            blocks.append({"type": "heading", "level": int(tag.name[1]), "text": text})
-        else:
-            blocks.append({"type": "para", "text": text})
+    for tag in body.find_all(["h1", "h2", "h3", "h4", "h5", "h6", "p", "table", "img"], recursive=True):
+        if tag.name in ("h1", "h2", "h3", "h4", "h5", "h6"):
+            text = re.sub(r"\s+", " ", tag.get_text(" ", strip=True))
+            if text:
+                blocks.append({"type": "heading", "level": int(tag.name[1]), "text": text})
+        elif tag.name == "p":
+            text = re.sub(r"\s+", " ", tag.get_text(" ", strip=True))
+            if text:
+                blocks.append({"type": "para", "text": text})
+        elif tag.name == "table":
+            rows = []
+            for tr in tag.find_all("tr"):
+                cells = tr.find_all(["th", "td"], recursive=False)
+                if cells:
+                    rows.append([
+                        re.sub(r"\s+", " ", cell.get_text(" ", strip=True)).strip()
+                        for cell in cells
+                    ])
+            if rows:
+                blocks.append({"type": "table", "rows": rows})
+        elif tag.name == "img":
+            if tag.find_parent(["p", "table"]):
+                continue
+            src = (tag.get("src") or "").strip()
+            if not src:
+                continue
+            image_bytes = None
+            mime = "image/png"
+            if src.startswith("data:image/"):
+                try:
+                    header, payload = src.split(",", 1)
+                    mime = header.split(";")[0].split(":", 1)[1]
+                    image_bytes = base64.b64decode(payload)
+                except Exception:
+                    image_bytes = None
+            else:
+                try:
+                    image_path = (Path(path).parent / src).resolve()
+                    if image_path.is_file():
+                        image_bytes = image_path.read_bytes()
+                except Exception:
+                    image_bytes = None
+            if image_bytes:
+                blocks.append({
+                    "type": "image",
+                    "data": base64.b64encode(image_bytes).decode("ascii"),
+                    "mime": mime,
+                    "filename": os.path.basename(src.split("?", 1)[0]),
+                })
     return blocks
 
 
@@ -801,6 +1020,13 @@ def render_txt(blocks, path):
                 out.append(text)
                 out.append("-" * max(3, len(text)))
             out.append("")
+        elif b["type"] == "table":
+            for row in b["rows"]:
+                out.append(" | ".join(row))
+            out.append("")
+        elif b["type"] == "image":
+            out.append("[Image: " + (b.get("filename") or b.get("src") or "picture") + "]")
+            out.append("")
         else:
             out.append(b["text"])
             out.append("")
@@ -814,6 +1040,19 @@ def render_md(blocks, path):
     for b in blocks:
         if b["type"] == "heading":
             out.append("#" * min(max(b["level"], 1), 6) + " " + b["text"])
+            out.append("")
+        elif b["type"] == "table":
+            rows = b["rows"]
+            if rows:
+                out.append("| " + " | ".join(rows[0]) + " |")
+                out.append("| " + " | ".join(["---"] * len(rows[0])) + " |")
+                for row in rows[1:]:
+                    out.append("| " + " | ".join(row) + " |")
+                out.append("")
+        elif b["type"] == "image":
+            name = b.get("filename") or b.get("src") or "picture"
+            src = b.get("src") or name
+            out.append(f"![{name}]({src})")
             out.append("")
         else:
             out.append(b["text"])
@@ -839,6 +1078,19 @@ def render_html(blocks, path, title="Converted Document"):
         if b["type"] == "heading":
             lvl = min(max(b["level"], 1), 6)
             parts.append(f"<h{lvl}>{html.escape(b['text'])}</h{lvl}>")
+        elif b["type"] == "table":
+            rows = []
+            for row in b["rows"]:
+                cells = "".join(f"<td>{html.escape(str(cell))}</td>" for cell in row)
+                rows.append(f"<tr>{cells}</tr>")
+            parts.append("<table border='1'>" + "".join(rows) + "</table>")
+        elif b["type"] == "image":
+            src = b.get("src")
+            if not src and b.get("data"):
+                src = f"data:{b.get('mime', 'image/png')};base64,{b['data']}"
+            if src:
+                alt = html.escape(b.get("filename") or "Image")
+                parts.append(f"<img src='{html.escape(src, quote=True)}' alt='{alt}'>")
         else:
             parts.append(f"<p>{html.escape(b['text'])}</p>")
     if not any_content:
@@ -857,9 +1109,98 @@ def render_docx(blocks, path):
     for b in blocks:
         if b["type"] == "heading":
             d.add_heading(b["text"], level=min(max(b["level"], 1), 9))
+        elif b["type"] == "table":
+            rows = b["rows"]
+            if rows:
+                table = d.add_table(rows=len(rows), cols=max(len(row) for row in rows))
+                table.style = "Table Grid"
+                for i, row in enumerate(rows):
+                    for j, value in enumerate(row):
+                        if j < len(table.rows[i].cells):
+                            table.rows[i].cells[j].text = str(value)
+        elif b["type"] == "image":
+            image_bytes = None
+            if b.get("data"):
+                try:
+                    image_bytes = base64.b64decode(b["data"])
+                except Exception:
+                    image_bytes = None
+            elif b.get("src"):
+                try:
+                    image_path = Path(b["src"])
+                    if not image_path.is_absolute() and os.path.isfile(image_path):
+                        image_bytes = image_path.read_bytes()
+                except Exception:
+                    image_bytes = None
+            if image_bytes:
+                d.add_picture(io.BytesIO(image_bytes))
+            else:
+                d.add_paragraph("[Image: " + (b.get("filename") or b.get("src") or "picture") + "]")
         else:
             d.add_paragraph(b["text"])
     d.save(path)
+
+
+def add_hidden_ocr_text_layer(src_path, dst_path, language=None):
+    """Create a PDF copy with OCR words as an invisible text layer.
+
+    The original PDF page content and images are never redrawn or removed.
+    PyMuPDF places OCR words at their detected coordinates with PDF text
+    rendering mode 3 (neither fill nor stroke), so the visible layout stays
+    unchanged while the PDF gains a searchable/selectable text layer.
+    """
+    if fitz is None:
+        raise RuntimeError("PyMuPDF is required to OCR PDF files.")
+    language = language or PDF_OCR_LANGUAGE
+    doc = fitz.open(src_path)
+    try:
+        for page in doc:
+            text_length = len(page.get_text("text") or "")
+            if text_length >= 40 or not page.get_images():
+                continue
+            try:
+                textpage = page.get_textpage_ocr(language=language, dpi=300)
+                data = page.get_text("dict", textpage=textpage)
+            except Exception as exc:
+                raise RuntimeError(
+                    "This scanned PDF needs OCR. Install Tesseract with the configured language data."
+                ) from exc
+            for block in data.get("blocks", []):
+                if block.get("type") != 0:
+                    continue
+                for line in block.get("lines", []):
+                    line_text = re.sub(r"\s+", " ", "".join(
+                        span.get("text", "") for span in line.get("spans", [])
+                    ).strip())
+                    if not line_text:
+                        continue
+                    bbox = line.get("bbox")
+                    if not bbox:
+                        continue
+                    x0, y0, x1, y1 = bbox
+                    height = max(1.0, y1 - y0)
+                    try:
+                        page.insert_text(
+                            (x0, y0 + height * 0.82),
+                            line_text,
+                            fontsize=max(1.0, height * 0.85),
+                            fontname="helv",
+                            text_color=(0, 0, 0),
+                            render_mode=3,
+                        )
+                    except TypeError:
+                        # Kept for narrow PyMuPDF compatibility: OCR text may
+                        # still be inserted as a normally rendered line.
+                        page.insert_text(
+                            (x0, y0 + height * 0.82),
+                            line_text,
+                            fontsize=max(1.0, height * 0.85),
+                            fontname="helv",
+                            text_color=(0, 0, 0),
+                        )
+        doc.save(dst_path, garbage=4, deflate=True)
+    finally:
+        doc.close()
 
 
 def render_pdf(blocks, path):
@@ -879,6 +1220,38 @@ def render_pdf(blocks, path):
     body_style = styles["BodyText"]
     story = []
     for b in blocks:
+        if b["type"] == "table":
+            rows = [[Paragraph(xml_escape(str(cell)), body_style) for cell in row] for row in b["rows"]]
+            if rows:
+                story.append(Table(rows, repeatRows=1, hAlign="LEFT"))
+                story.append(Spacer(1, 8))
+            continue
+        if b["type"] == "image":
+            image_bytes = None
+            if b.get("data"):
+                try:
+                    image_bytes = base64.b64decode(b["data"])
+                except Exception:
+                    image_bytes = None
+            elif b.get("src"):
+                try:
+                    image_path = Path(b["src"])
+                    if image_path.is_file():
+                        image_bytes = image_path.read_bytes()
+                except Exception:
+                    image_bytes = None
+            if image_bytes:
+                try:
+                    pic = Image(io.BytesIO(image_bytes))
+                    pic.drawWidth = min(pic.imageWidth, 6 * inch)
+                    pic.drawHeight = pic.drawWidth * pic.imageHeight / max(pic.imageWidth, 1)
+                    story.append(pic)
+                    story.append(Spacer(1, 8))
+                except Exception:
+                    story.append(Paragraph("[Image]", body_style))
+            else:
+                story.append(Paragraph("[Image: " + xml_escape(b.get("filename") or b.get("src") or "picture") + "]", body_style))
+            continue
         text = xml_escape(b["text"])
         if b["type"] == "heading":
             lvl = min(b["level"], 3)
@@ -913,6 +1286,7 @@ def render_epub(blocks, path, book_title="Converted Document"):
         chapters_blocks = [[{"type": "para", "text": "(empty document)"}]]
 
     epub_items = []
+    image_items = []
     for i, chap_blocks in enumerate(chapters_blocks):
         title = next((b["text"] for b in chap_blocks if b["type"] == "heading"), f"Chapter {i + 1}")
         html_parts = []
@@ -921,6 +1295,36 @@ def render_epub(blocks, path, book_title="Converted Document"):
             if b["type"] == "heading":
                 lvl = min(max(b["level"], 1), 6)
                 html_parts.append(f"<h{lvl}>{safe}</h{lvl}>")
+            elif b["type"] == "table":
+                rows = []
+                for row in b["rows"]:
+                    cells = "".join(f"<td>{html.escape(str(cell))}</td>" for cell in row)
+                    rows.append(f"<tr>{cells}</tr>")
+                html_parts.append("<table border='1'>" + "".join(rows) + "</table>")
+            elif b["type"] == "image":
+                image_bytes = None
+                if b.get("data"):
+                    try:
+                        image_bytes = base64.b64decode(b["data"])
+                    except Exception:
+                        pass
+                if image_bytes:
+                    mime = b.get("mime", "image/png")
+                    ext = mime.rsplit("/", 1)[-1].lower()
+                    if ext == "jpeg":
+                        ext = "jpg"
+                    filename = f"images/image_{len(image_items) + 1}.{ext}"
+                    item = epub.EpubItem(
+                        uid=f"image_{len(image_items) + 1}",
+                        file_name=filename,
+                        media_type=mime,
+                        content=image_bytes,
+                    )
+                    image_items.append(item)
+                    alt = html.escape(b.get("filename") or "Image")
+                    html_parts.append(f"<img src='{html.escape(filename)}' alt='{alt}'>")
+                else:
+                    html_parts.append(f"<p>[Image: {html.escape(b.get('filename') or b.get('src') or 'picture')}]</p>")
             else:
                 html_parts.append(f"<p>{safe}</p>")
         content = f"<html><head><title>{html.escape(title)}</title></head><body>{''.join(html_parts)}</body></html>"
@@ -928,6 +1332,9 @@ def render_epub(blocks, path, book_title="Converted Document"):
         c.set_content(content)
         book.add_item(c)
         epub_items.append(c)
+
+    for image_item in image_items:
+        book.add_item(image_item)
 
     book.toc = epub_items
     book.add_item(epub.EpubNcx())
@@ -1061,6 +1468,17 @@ def split_document(src_path, ext, ranges, target_ext, out_dir):
     else:
         raise ValueError("split_document only supports pdf/epub; use block-based splitting for other formats.")
     if target_ext == ext:
+        if ext == "pdf" and fitz is not None:
+            ocr_outputs = []
+            for p in intermediate:
+                ocr_path = os.path.join(out_dir, f"ocr_{uuid.uuid4().hex}.pdf")
+                add_hidden_ocr_text_layer(p, ocr_path)
+                try:
+                    os.unlink(p)
+                except Exception:
+                    pass
+                ocr_outputs.append(ocr_path)
+            return ocr_outputs
         return intermediate
     outputs = []
     for p in intermediate:
@@ -1905,8 +2323,11 @@ def api_convert_batch():
                     raise ValueError("AZW3 files can only be converted to EPUB.")
                 convert_azw3_to_epub(rec["abs_path"], rec["filename"], out_path)
             else:
-                blocks, _ = get_blocks(rec)
-                render_blocks(blocks, target, out_path)
+                if rec["ext"] == "pdf" and target == "pdf":
+                    add_hidden_ocr_text_layer(rec["abs_path"], out_path)
+                else:
+                    blocks, _ = get_blocks(rec)
+                    render_blocks(blocks, target, out_path)
             fname = f"{safe_stem(rec['filename'])}.{target}"
             register_output(out_id, fname, target, stored_name)
             outputs.append({"output_id": out_id, "filename": fname})
@@ -1962,8 +2383,11 @@ def api_convert():
                 return jsonify(error="AZW3 files can only be converted to EPUB."), 400
             convert_azw3_to_epub(rec["abs_path"], rec["filename"], out_path)
         else:
-            blocks, _ = get_blocks(rec)
-            render_blocks(blocks, target, out_path)
+            if rec["ext"] == "pdf" and target == "pdf":
+                add_hidden_ocr_text_layer(rec["abs_path"], out_path)
+            else:
+                blocks, _ = get_blocks(rec)
+                render_blocks(blocks, target, out_path)
     except ValueError as e:
         return jsonify(error=str(e)), 400
     except Exception as e:
