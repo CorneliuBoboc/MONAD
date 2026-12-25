@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.22.1)
+project(diarix_sherpa_segment_bridge LANGUAGES CXX)
+
+add_library(diarix_sherpa_segment_bridge SHARED sherpa_segment_bridge.cpp)
+target_compile_features(diarix_sherpa_segment_bridge PRIVATE cxx_std_17)
+target_link_libraries(diarix_sherpa_segment_bridge PRIVATE dl)
