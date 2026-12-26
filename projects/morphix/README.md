@@ -77,10 +77,13 @@ become outdated.
 
 This tool works at the **structure level** (headings + paragraphs), not the
 pixel/layout level. It intentionally does not aim to be a byte-perfect
-document converter. Concretely:
+document converter. Tables and embedded pictures are preserved across the
+supported conversions when the source format exposes them. Concretely:
 
-- Images, tables, footnotes, columns, fonts, and precise page layout are
-  **not preserved** across conversions.
+- Tables and pictures are retained, but exact table styling, image positioning,
+  typography, columns, footnotes, and precise page layout are not guaranteed.
+- OCRed PDF pages keep their original visual page content and add OCR text at
+  the detected coordinates using an invisible PDF text-rendering layer.
 - PDF heading detection is a font-size/boldness heuristic (via PyMuPDF) —
   it's good but not perfect, and is unavailable in the `pypdf` fallback mode.
 - Manual "split by range" for DOCX/HTML/MD/TXT requires existing top-level

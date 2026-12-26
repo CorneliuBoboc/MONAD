@@ -1664,7 +1664,8 @@ def download_transcription():
         abort(404)
     buf = io.BytesIO(sess["transcript"].encode("utf-8"))
     buf.seek(0)
-    return send_file(buf, as_attachment=True, download_name="transcription.txt", mimetype="text/plain")
+    base = os.path.splitext(sess["source_files"][0]["name"])[0]
+    return send_file(buf, as_attachment=True, download_name=f"{base}.txt", mimetype="text/plain")
 
 
 @app.route("/api/download/transcription/<int:idx>")
@@ -1720,7 +1721,8 @@ def download_zip():
                 base = os.path.splitext(item.get("name", f"transcription_{i}"))[0] or f"transcription_{i}"
                 z.writestr(f"transcriptions/{base}.txt", item["transcript"])
         elif sess.get("transcript"):
-            z.writestr("transcription.txt", sess["transcript"])
+            base = os.path.splitext(sess["source_files"][0]["name"])[0]
+            z.writestr(f"{base}.txt", sess["transcript"])
         if sess["chunks"]:
             for c in sess["chunks"]:
                 if os.path.exists(c["path"]):
