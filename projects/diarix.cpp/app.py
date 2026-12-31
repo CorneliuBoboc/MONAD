@@ -2872,7 +2872,7 @@ document.getElementById('loadBtn').addEventListener('click', async ()=>{
     if (state.multifile) {
       goTab('transcribe');
     } else if (state.files.length) {
-      goTab('cut');
+      goTab('transcribe');
     }
   }catch(e){ toast(e.message); }
   finally{ btn.disabled = false; btn.textContent = modeUpload.classList.contains('active') ? 'Add files' : 'Load URL(s)'; }
