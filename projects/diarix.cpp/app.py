@@ -189,6 +189,16 @@ def public_file_entry(f):
     }
 
 
+def transcription_txt_name(source_name=None, fallback="transcription"):
+    """Return a safe TXT download name based on the source media name."""
+    raw_name = os.path.basename(str(source_name or "").strip())
+    base = os.path.splitext(raw_name)[0].strip()
+    base = secure_filename(base)
+    if not base:
+        base = fallback
+    return f"{base}.txt"
+
+
 def sync_primary_source(sess):
     """Keep sess['source'] / multifile flags aligned with source_files order."""
     files = sess["source_files"]
@@ -1849,7 +1859,14 @@ def download_transcription():
         abort(404)
     buf = io.BytesIO(sess["transcript"].encode("utf-8"))
     buf.seek(0)
-    return send_file(buf, as_attachment=True, download_name="transcription.txt", mimetype="text/plain")
+    source_files = sess.get("source_files") or []
+    source_name = source_files[0].get("name") if source_files else None
+    return send_file(
+        buf,
+        as_attachment=True,
+        download_name=transcription_txt_name(source_name),
+        mimetype="text/plain",
+    )
 
 
 @app.route("/api/download/transcription/<int:idx>")
@@ -1863,8 +1880,10 @@ def download_transcription_indexed(idx):
     if idx < 0 or idx >= len(transcriptions):
         abort(404)
     item = transcriptions[idx]
-    base = os.path.splitext(item.get("name", f"transcription_{idx}"))[0] or f"transcription_{idx}"
-    fname = f"{base}.txt"
+    fname = transcription_txt_name(
+        item.get("name"),
+        fallback=f"transcription_{idx}",
+    )
     buf = io.BytesIO(item["transcript"].encode("utf-8"))
     buf.seek(0)
     return send_file(buf, as_attachment=True, download_name=fname, mimetype="text/plain")
@@ -1884,8 +1903,7 @@ def download_transcription_file(file_id):
     )
     if item is None:
         abort(404)
-    base = os.path.splitext(item.get("name", "transcription"))[0] or "transcription"
-    fname = f"{base}.txt"
+    fname = transcription_txt_name(item.get("name"))
     buf = io.BytesIO(item["transcript"].encode("utf-8"))
     buf.seek(0)
     return send_file(buf, as_attachment=True, download_name=fname, mimetype="text/plain")
@@ -1902,10 +1920,18 @@ def download_zip():
         if sess.get("transcriptions"):
             # multi-file mode: one txt per source file
             for i, item in enumerate(sess["transcriptions"]):
-                base = os.path.splitext(item.get("name", f"transcription_{i}"))[0] or f"transcription_{i}"
-                z.writestr(f"transcriptions/{base}.txt", item["transcript"])
+                fname = transcription_txt_name(
+                    item.get("name"),
+                    fallback=f"transcription_{i}",
+                )
+                z.writestr(f"transcriptions/{fname}", item["transcript"])
         elif sess.get("transcript"):
-            z.writestr("transcription.txt", sess["transcript"])
+            source_files = sess.get("source_files") or []
+            source_name = source_files[0].get("name") if source_files else None
+            z.writestr(
+                transcription_txt_name(source_name),
+                sess["transcript"],
+            )
         if sess["chunks"]:
             for c in sess["chunks"]:
                 if os.path.exists(c["path"]):
